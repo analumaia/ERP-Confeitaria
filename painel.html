@@ -419,11 +419,49 @@
   <section class="conteudo-modulo" data-modulo="caixa">
     <div class="barra-modulo">
       <h2>Controle de caixa</h2>
-      <div style="display:flex; align-items:center; gap:10px; flex:1; justify-content:center;">
-        <label for="filtroPeriodoCaixa" class="item-sub" style="white-space:nowrap;">Período:</label>
-        <input type="month" id="filtroPeriodoCaixa" class="campo-busca" style="max-width:200px;">
-      </div>
       <button class="btn-novo" id="btnNovoLancamento">+ Lançamento manual</button>
+    </div>
+
+    <div class="cartao-item dre-controles" style="margin-bottom:16px;">
+      <div class="dre-campo">
+        <label for="caixaModo" class="item-sub">Ver</label>
+        <select id="caixaModo" class="campo-busca">
+          <option value="mes">Um mês</option>
+          <option value="periodo">Período</option>
+        </select>
+      </div>
+      <div class="dre-campo" id="caixaBlocoMes">
+        <label for="filtroPeriodoCaixa" class="item-sub">Mês</label>
+        <div class="dre-mes">
+          <button type="button" class="btn-acao" id="caixaMesAnterior" aria-label="Mês anterior">‹</button>
+          <input type="month" id="filtroPeriodoCaixa" class="campo-busca">
+          <button type="button" class="btn-acao" id="caixaMesSeguinte" aria-label="Mês seguinte">›</button>
+        </div>
+      </div>
+      <div class="dre-campo" id="caixaBlocoPeriodo" style="display:none;">
+        <label for="caixaDe" class="item-sub">De / até</label>
+        <div class="dre-mes">
+          <input type="date" id="caixaDe" class="campo-busca" aria-label="Data inicial">
+          <input type="date" id="caixaAte" class="campo-busca" aria-label="Data final">
+        </div>
+      </div>
+      <div class="dre-campo">
+        <label for="caixaAtalhos" class="item-sub">Atalhos</label>
+        <select id="caixaAtalhos" class="campo-busca">
+          <option value="">Escolher...</option>
+          <option value="3m">Últimos 3 meses</option>
+          <option value="6m">Últimos 6 meses</option>
+          <option value="ano">Este ano</option>
+          <option value="ano_passado">Ano passado</option>
+        </select>
+      </div>
+      <div class="dre-campo" style="margin-left:auto;">
+        <span class="item-sub">Exportar CSV</span>
+        <div class="dre-mes">
+          <button type="button" class="btn-secundario" id="caixaBaixarCsv">Fluxo de caixa</button>
+          <button type="button" class="btn-secundario" id="caixaBaixarLancamentosCsv">Lançamentos</button>
+        </div>
+      </div>
     </div>
 
     <!-- Demonstração do fluxo de caixa (montada por caixa.js) -->
@@ -431,7 +469,7 @@
       <div class="tabela-container" style="box-shadow:none;">
         <table class="tabela-movimentacoes fluxo-tabela">
           <thead id="cabecalhoFluxoCaixa"></thead>
-          <tbody id="resumoCaixa"><tr><td colspan="3" class="lista-vazia">Carregando...</td></tr></tbody>
+          <tbody id="resumoCaixa"><tr><td class="lista-vazia">Carregando...</td></tr></tbody>
         </table>
       </div>
     </div>

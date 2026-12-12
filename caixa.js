@@ -1,8 +1,12 @@
 /* ============================================================
-   CONTROLE DE CAIXA — entradas e saídas da empresa: resumo do
-   período, resumo por grupo do DRE, relatório dos
-   lançamentos em tabela, e o lançamento manual (agora com
-   categoria de verdade, não mais texto livre).
+   CONTROLE DE CAIXA — entradas e saídas da empresa: fluxo de
+   caixa do período, relatório dos lançamentos em tabela,
+   exportação em CSV e o lançamento manual (com categoria de
+   verdade, não mais texto livre).
+
+   - Período: um mês (com ‹ ›) ou um intervalo de datas qualquer,
+     igual ao Relatório DRE. Em intervalo, cada mês vira uma coluna
+     mais a coluna Total.
 
    Esta tela veio do antigo "Financeiro" (financeiro.js, que deixa
    de ser usado). A aba Financeiro ficou reservada para novos
@@ -11,10 +15,21 @@
    Categorias financeiras (tabela categorias_financeiras) são
    cadastradas em Configurações (configuracoes.js) e cada uma
    pertence a um "grupo do DRE" — é esse agrupamento que monta a
-   DRE resumida e os cards de resumo abaixo automaticamente.
+   DRE resumida e o fluxo de caixa abaixo automaticamente.
+
+   Usa buscarPaginado (dashboard.js, carregado antes deste).
    ============================================================ */
 
 const filtroPeriodoCaixa = document.getElementById('filtroPeriodoCaixa');
+
+const CAIXA = {
+  de: null, ate: null, // AAAA-MM-DD do período em exibição
+  fluxo: null,         // demonstração já calculada (tela e CSV usam a mesma)
+  token: 0,            // descarta respostas antigas se o período mudar rápido
+};
+
+const CAIXA_MAX_MESES = 24;
+const MESES_CURTOS_CAIXA = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
 
 // Vocabulário fixo de grupos do DRE — usado aqui e em configuracoes.js
 // (configuracoes.js carrega DEPOIS de caixa.js no painel.html, então
@@ -57,6 +72,10 @@ function grupoDoLancamento(l){
   return null;
 }
 
+function nomeCategoriaCaixa(l){
+  return l.categorias_financeiras ? l.categorias_financeiras.nome : (l.categoria ? capitalizar(l.categoria) : 'Sem categoria');
+}
+
 // --------------------------------------------------------
 // RESULTADO DO MÊS (regime de competência) — ÚNICA fonte do lucro
 // no sistema: a DRE aqui e o "Lucro" da Visão geral usam esta função.
@@ -72,7 +91,7 @@ function grupoDoLancamento(l){
 //  - o CMV é o custo congelado no momento da venda (pedidos.cmv_total).
 // Lançamentos MANUAIS entram pelo grupo da categoria escolhida.
 // O fluxo de caixa (entradas/saídas) continua existindo à parte,
-// nos cartões do topo desta tela.
+// nesta tela.
 // --------------------------------------------------------
 const SELECT_PEDIDOS_RESULTADO = '*, pedido_itens(quantidade, preco_unitario, produto_id, produtos(nome)), pedido_embalagens(quantidade, embalagens(custo_unitario)), formas_pagamento(taxa_percentual)';
 
@@ -157,29 +176,84 @@ function calcularResultadoMes(pedidos, lancamentos, custoPorProduto){
   return r;
 }
 
-async function carregarCaixa(){
-  const mesAno = filtroPeriodoCaixa.value || mesAtualISO();
-  const { primeiroDia, ultimoDia } = limitesDoMes(mesAno);
+// --------------------------------------------------------
+// Período
+// --------------------------------------------------------
+function somarMesesCaixa(chaveMes, n){
+  const [a, m] = chaveMes.split('-').map(Number);
+  const d = new Date(a, m - 1 + n, 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
 
+function listarMesesCaixa(de, ate){
+  const lista = [];
+  let atual = de.slice(0, 7);
+  const fim = ate.slice(0, 7);
+  while (atual <= fim && lista.length <= CAIXA_MAX_MESES){
+    lista.push(atual);
+    atual = somarMesesCaixa(atual, 1);
+  }
+  return lista;
+}
+
+function lerPeriodoCaixa(){
+  if (document.getElementById('caixaModo').value === 'mes'){
+    const { primeiroDia, ultimoDia } = limitesDoMes(filtroPeriodoCaixa.value || mesAtualISO());
+    return { de: primeiroDia, ate: ultimoDia };
+  }
+  return { de: document.getElementById('caixaDe').value, ate: document.getElementById('caixaAte').value };
+}
+
+function atualizarControlesCaixa(){
+  const ehMes = document.getElementById('caixaModo').value === 'mes';
+  document.getElementById('caixaBlocoMes').style.display = ehMes ? '' : 'none';
+  document.getElementById('caixaBlocoPeriodo').style.display = ehMes ? 'none' : '';
+}
+
+function avisarPeriodoCaixa(texto){
+  CAIXA.fluxo = null;
+  CAIXA.token++;
+  dadosCarregados.lancamentosCaixa = [];
+  document.getElementById('cabecalhoFluxoCaixa').innerHTML = '';
+  document.getElementById('resumoCaixa').innerHTML = `<tr><td class="lista-vazia">${texto}</td></tr>`;
+  document.getElementById('corpoTabelaCaixa').innerHTML = `<tr><td colspan="6" class="lista-vazia">${texto}</td></tr>`;
+  document.getElementById('resumoFiltroCaixa').innerHTML = '';
+}
+
+// --------------------------------------------------------
+// Carregar
+// --------------------------------------------------------
+async function carregarCaixa(){
+  const { de, ate } = lerPeriodoCaixa();
+
+  if (!de || !ate || de < '2000-01-01') return avisarPeriodoCaixa('Informe a data inicial e a final.');
+  if (de > ate) return avisarPeriodoCaixa('A data inicial é depois da final.');
+  if (listarMesesCaixa(de, ate).length > CAIXA_MAX_MESES) return avisarPeriodoCaixa(`Período longo demais: escolha no máximo ${CAIXA_MAX_MESES} meses.`);
+
+  const token = ++CAIXA.token;
+  CAIXA.fluxo = null;
   const containerResumo = document.getElementById('resumoCaixa');
   const corpo = document.getElementById('corpoTabelaCaixa');
-  containerResumo.innerHTML = '<tr><td colspan="3" class="lista-vazia">Carregando...</td></tr>';
+  document.getElementById('cabecalhoFluxoCaixa').innerHTML = '';
+  containerResumo.innerHTML = '<tr><td class="lista-vazia">Carregando...</td></tr>';
   corpo.innerHTML = '<tr><td colspan="6" class="lista-vazia">Carregando...</td></tr>';
 
   const [respLancamentos, respCategorias, respAnteriores] = await Promise.all([
-    supabaseClient
+    buscarPaginado(() => supabaseClient
       .from('lancamentos_financeiros')
       .select('*, categorias_financeiras(nome, grupo_dre)')
-      .gte('data', primeiroDia)
-      .lte('data', ultimoDia)
+      .gte('data', de)
+      .lte('data', ate)
       .order('data', { ascending: false })
-      .order('criado_em', { ascending: false }),
+      .order('criado_em', { ascending: false })
+      .order('id')),
     supabaseClient.from('categorias_financeiras').select('*').eq('ativo', true).order('nome'),
-    buscarLancamentosAnterioresCaixa(primeiroDia),
+    buscarLancamentosAnterioresCaixa(de),
   ]);
+  if (token !== CAIXA.token) return; // chegou uma consulta mais nova
 
   if (respLancamentos.error || respAnteriores.error){
-    containerResumo.innerHTML = '<tr><td colspan="3" class="lista-vazia">Não foi possível carregar o fluxo de caixa.</td></tr>';
+    containerResumo.innerHTML = '<tr><td class="lista-vazia">Não foi possível carregar o fluxo de caixa.</td></tr>';
     corpo.innerHTML = '<tr><td colspan="6" class="lista-vazia">Não foi possível carregar os lançamentos. Se ainda não rodou, execute o SQL <strong>migracao-categorias-financeiras.sql</strong> no Supabase.</td></tr>';
     mostrarToast('Erro ao carregar o controle de caixa.', 'erro');
     return;
@@ -190,7 +264,10 @@ async function carregarCaixa(){
   categoriasFinanceirasAtivas = respCategorias.data || [];
 
   const saldoInicial = respAnteriores.data.reduce((s, l) => s + (l.tipo === 'entrada' ? Number(l.valor) : -Number(l.valor)), 0);
-  renderizarFluxoCaixa(data, saldoInicial, mesAno);
+  CAIXA.de = de;
+  CAIXA.ate = ate;
+  CAIXA.fluxo = montarFluxoCaixa(data, saldoInicial, de, ate);
+  renderizarFluxoCaixa();
 
   montarOpcoesFiltroCategoriaCaixa(data);
   renderizarTabelaCaixa();
@@ -199,85 +276,144 @@ async function carregarCaixa(){
 // --------------------------------------------------------
 // FLUXO DE CAIXA (método direto, em formato de demonstração):
 //   Saldo inicial + Entradas − Saídas = Saldo final
-// O saldo inicial é a soma de todos os lançamentos anteriores ao mês
-// (não é conciliado com o extrato do banco). Entradas e saídas são
-// agrupadas pelo grupo do DRE da categoria e, dentro dele, por categoria.
-// Saídas aparecem entre parênteses, como nas planilhas contábeis.
+// O saldo inicial é a soma de todos os lançamentos anteriores ao
+// período (não é conciliado com o extrato do banco). Entradas e saídas
+// são agrupadas pelo grupo do DRE da categoria e, dentro dele, por
+// categoria. Saídas aparecem entre parênteses, como nas planilhas contábeis.
+//
+// Cada linha guarda uma lista de valores, um por coluna: os meses do
+// período e, se houver mais de um, o Total.
 // --------------------------------------------------------
 async function buscarLancamentosAnterioresCaixa(primeiroDia){
-  const todos = [];
-  for (let inicio = 0; ; inicio += 1000){
-    const { data, error } = await supabaseClient.from('lancamentos_financeiros')
-      .select('tipo, valor').lt('data', primeiroDia).order('data').order('id').range(inicio, inicio + 999);
-    if (error) return { error };
-    todos.push(...data);
-    if (data.length < 1000) break;
-  }
-  return { data: todos };
+  return buscarPaginado(() => supabaseClient.from('lancamentos_financeiros')
+    .select('tipo, valor').lt('data', primeiroDia).order('data').order('id'));
 }
 
-function montarSecaoFluxoCaixa(lancamentos, tipo){
-  const grupos = {};
-  lancamentos.filter(l => l.tipo === tipo).forEach(l => {
-    const codigo = grupoDoLancamento(l) || '__sem';
-    const g = grupos[codigo] = grupos[codigo] || { codigo, total: 0, cats: {} };
-    const nome = l.categorias_financeiras ? l.categorias_financeiras.nome : (l.categoria ? capitalizar(l.categoria) : 'Sem categoria');
-    const chave = chaveCategoriaCaixa(l);
-    const c = g.cats[chave + '|' + nome] = g.cats[chave + '|' + nome] || { chave, nome, total: 0, qtd: 0 };
-    c.total += Number(l.valor); c.qtd++; g.total += Number(l.valor);
+function montarFluxoCaixa(lancamentos, saldoInicial, de, ate){
+  const meses = listarMesesCaixa(de, ate);
+  const varios = meses.length > 1;
+  const mesAtual = mesAtualISO();
+
+  const colunas = meses.map(chave => {
+    const [a, m] = chave.split('-').map(Number);
+    const { primeiroDia, ultimoDia } = limitesDoMes(chave);
+    const sub = chave > mesAtual ? 'futuro'
+      : chave === mesAtual ? 'em andamento'
+      : (de > primeiroDia || ate < ultimoDia) ? 'parcial' : '';
+    return { rotulo: `${MESES_CURTOS_CAIXA[m - 1]}/${a}`, sub };
   });
-  const ordem = codigo => { const i = GRUPOS_DRE.findIndex(x => x.codigo === codigo); return i < 0 ? 99 : i; };
-  const lista = Object.values(grupos).sort((a, b) => ordem(a.codigo) - ordem(b.codigo));
-  lista.forEach(g => { g.catsOrdenadas = Object.values(g.cats).sort((a, b) => b.total - a.total); });
-  return { grupos: lista, total: lista.reduce((s, g) => s + g.total, 0) };
+  if (varios) colunas.push({ rotulo: 'Total', sub: '' });
+
+  const zeros = () => colunas.map(() => 0);
+  const acumular = (valores, indice, v) => {
+    valores[indice] += v;
+    if (varios) valores[colunas.length - 1] += v;
+  };
+  const ultimo = valores => valores[valores.length - 1];
+
+  function secao(tipo){
+    const grupos = {};
+    const total = zeros();
+    lancamentos.filter(l => l.tipo === tipo).forEach(l => {
+      const indice = meses.indexOf(String(l.data).slice(0, 7));
+      if (indice < 0) return;
+      const valor = Number(l.valor);
+      const codigo = grupoDoLancamento(l) || '__sem';
+      const g = grupos[codigo] = grupos[codigo] || { codigo, valores: zeros(), cats: {} };
+      const nome = nomeCategoriaCaixa(l);
+      const chave = chaveCategoriaCaixa(l);
+      const c = g.cats[chave + '|' + nome] = g.cats[chave + '|' + nome] || { chave, nome, valores: zeros(), qtd: 0 };
+      acumular(c.valores, indice, valor);
+      acumular(g.valores, indice, valor);
+      acumular(total, indice, valor);
+      c.qtd++;
+    });
+    const ordem = codigo => { const i = GRUPOS_DRE.findIndex(x => x.codigo === codigo); return i < 0 ? 99 : i; };
+    const lista = Object.values(grupos).sort((a, b) => ordem(a.codigo) - ordem(b.codigo));
+    lista.forEach(g => {
+      g.rotulo = g.codigo === '__sem' ? '⚠ Sem grupo (categoria não definida)' : rotuloGrupoDre(g.codigo);
+      g.categorias = Object.values(g.cats).sort((a, b) => ultimo(b.valores) - ultimo(a.valores));
+    });
+    return { grupos: lista, total };
+  }
+
+  const entradas = secao('entrada');
+  const saidas = secao('saida');
+  const variacao = colunas.map((_, i) => entradas.total[i] - saidas.total[i]);
+
+  // o saldo final de um mês é o saldo inicial do seguinte; o Total vai do início ao fim do período
+  const iniciais = zeros(), finais = zeros();
+  let saldo = saldoInicial;
+  meses.forEach((_, i) => {
+    iniciais[i] = saldo;
+    saldo += variacao[i];
+    finais[i] = saldo;
+  });
+  if (varios){
+    iniciais[meses.length] = saldoInicial;
+    finais[meses.length] = saldo;
+  }
+
+  return { colunas, varios, iniciais, entradas, saidas, variacao, finais };
 }
 
-function renderizarFluxoCaixa(lancamentos, saldoInicial, mesAno){
-  const [ano, mes] = mesAno.split('-').map(Number);
-  const nomeMes = new Date(ano, mes - 1, 1).toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' });
+function renderizarFluxoCaixa(){
+  const f = CAIXA.fluxo;
+  const n = f.colunas.length;
+  const largura = n + 2; // descrição + colunas + %
   const m = v => Math.abs(v).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
   const pos = v => (v < -0.005 ? `<span class="fluxo-neg">(${m(v)})</span>` : m(v));   // positivo normal, negativo entre parênteses
   const neg = v => (v > 0.005 ? `<span class="fluxo-neg">(${m(v)})</span>` : m(0));    // saídas sempre entre parênteses
   const pct = (parte, todo) => (todo > 0.005 ? (parte / todo * 100).toLocaleString('pt-BR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + '%' : '');
+  const celulas = (valores, formatar) => valores.map(v => `<td class="fluxo-num">${formatar(v)}</td>`).join('');
+  const dataBr = iso => new Date(iso + 'T12:00:00').toLocaleDateString('pt-BR');
 
-  const ent = montarSecaoFluxoCaixa(lancamentos, 'entrada');
-  const sai = montarSecaoFluxoCaixa(lancamentos, 'saida');
-  const variacao = ent.total - sai.total;
-  const saldoFinal = saldoInicial + variacao;
+  const periodo = document.getElementById('caixaModo').value === 'mes'
+    ? new Date(CAIXA.de + 'T12:00:00').toLocaleDateString('pt-BR', { month: 'long', year: 'numeric' })
+    : `${dataBr(CAIXA.de)} a ${dataBr(CAIXA.ate)}`;
 
-  document.getElementById('cabecalhoFluxoCaixa').innerHTML = `
-    <tr><th>Fluxo de caixa — ${nomeMes}</th><th class="fluxo-num">R$</th><th class="fluxo-num">% da seção</th></tr>`;
+  const cabecalho = document.getElementById('cabecalhoFluxoCaixa');
+  cabecalho.innerHTML = `
+    <tr>
+      <th>Fluxo de caixa — ${periodo}</th>
+      ${f.colunas.map(c => `<th class="fluxo-num">${f.varios ? c.rotulo : 'R$'}${c.sub ? `<span class="item-sub" style="display:block; text-transform:none;">${c.sub}</span>` : ''}</th>`).join('')}
+      <th class="fluxo-num">% da seção${f.varios ? ' (total)' : ''}</th>
+    </tr>`;
+  // com várias colunas a tabela rola de lado em vez de espremer os valores
+  cabecalho.closest('table').style.minWidth = f.varios ? `${380 + n * 130}px` : '';
 
-  const secao = (titulo, s, formatar, classe) => {
-    if (!s.grupos.length) return `<tr class="fluxo-secao"><td colspan="3">${titulo}</td></tr><tr><td colspan="3" class="item-sub" style="padding-left:28px;">Nenhum lançamento no período.</td></tr>`;
-    const linhas = s.grupos.map(g => {
-      const rotulo = g.codigo === '__sem' ? '⚠ Sem grupo (categoria não definida)' : rotuloGrupoDre(g.codigo);
-      return `
-        <tr class="fluxo-grupo"><td>${esc(rotulo)}</td><td class="fluxo-num">${formatar(g.total)}</td><td class="fluxo-num">${pct(g.total, s.total)}</td></tr>
-        ${g.catsOrdenadas.map(c => `
-          <tr class="fluxo-cat" data-filtrar-categoria="${esc(c.chave)}" title="Filtrar lançamentos desta categoria">
-            <td>${esc(c.nome)} <span class="fluxo-qtd">${c.qtd} lanç.</span></td>
-            <td class="fluxo-num">${formatar(c.total)}</td>
-            <td class="fluxo-num">${pct(c.total, s.total)}</td>
-          </tr>`).join('')}`;
-    }).join('');
-    return `<tr class="fluxo-secao"><td colspan="3">${titulo}</td></tr>${linhas}`;
+  const linha = (classe, rotulo, valores, formatar, ultimaCelula) =>
+    `<tr class="${classe}"><td>${rotulo}</td>${celulas(valores, formatar)}<td class="fluxo-num">${ultimaCelula || ''}</td></tr>`;
+
+  const secao = (titulo, s, formatar) => {
+    const cabeca = `<tr class="fluxo-secao"><td colspan="${largura}">${titulo}</td></tr>`;
+    if (!s.grupos.length) return `${cabeca}<tr><td colspan="${largura}" class="item-sub" style="padding-left:28px;">Nenhum lançamento no período.</td></tr>`;
+    const totalSecao = s.total[n - 1];
+    return cabeca + s.grupos.map(g =>
+      linha('fluxo-grupo', esc(g.rotulo), g.valores, formatar, pct(g.valores[n - 1], totalSecao)) +
+      g.categorias.map(c => `
+        <tr class="fluxo-cat" data-filtrar-categoria="${esc(c.chave)}" title="Filtrar lançamentos desta categoria">
+          <td>${esc(c.nome)} <span class="fluxo-qtd">${c.qtd} lanç.</span></td>
+          ${celulas(c.valores, formatar)}
+          <td class="fluxo-num">${pct(c.valores[n - 1], totalSecao)}</td>
+        </tr>`).join('')
+    ).join('');
   };
 
   document.getElementById('resumoCaixa').innerHTML = `
-    <tr class="fluxo-saldo"><td>(=) Saldo inicial do período</td><td class="fluxo-num">${pos(saldoInicial)}</td><td></td></tr>
-    ${secao('(+) ENTRADAS', ent, v => m(v))}
-    <tr class="fluxo-total"><td>(=) Total de entradas</td><td class="fluxo-num" style="color:var(--verde);">${m(ent.total)}</td><td></td></tr>
-    ${secao('(−) SAÍDAS', sai, neg)}
-    <tr class="fluxo-total"><td>(=) Total de saídas</td><td class="fluxo-num">${neg(sai.total)}</td><td></td></tr>
-    <tr class="fluxo-total"><td>(=) Variação líquida do caixa no período <span class="fluxo-qtd">entradas − saídas</span></td><td class="fluxo-num">${pos(variacao)}</td><td></td></tr>
-    <tr class="fluxo-final"><td>(=) Saldo final do período</td><td class="fluxo-num">${pos(saldoFinal)}</td><td></td></tr>
-    <tr><td colspan="3" class="item-sub" style="white-space:normal;">O saldo inicial é a soma de todos os lançamentos anteriores a este mês, não um saldo conciliado com o banco. Se ele não bater com o dinheiro real, falta lançar algum valor antigo (ex.: saldo de abertura).</td></tr>`;
+    ${linha('fluxo-saldo', '(=) Saldo inicial', f.iniciais, pos)}
+    ${secao('(+) ENTRADAS', f.entradas, v => m(v))}
+    ${linha('fluxo-total', '(=) Total de entradas', f.entradas.total, v => `<span style="color:var(--verde);">${m(v)}</span>`)}
+    ${secao('(−) SAÍDAS', f.saidas, neg)}
+    ${linha('fluxo-total', '(=) Total de saídas', f.saidas.total, neg)}
+    ${linha('fluxo-total', '(=) Variação líquida do caixa <span class="fluxo-qtd">entradas − saídas</span>', f.variacao, pos)}
+    ${linha('fluxo-final', '(=) Saldo final', f.finais, pos)}
+    <tr><td colspan="${largura}" class="item-sub" style="white-space:normal;">O saldo inicial é a soma de todos os lançamentos anteriores a ${dataBr(CAIXA.de)}, não um saldo conciliado com o banco. Se ele não bater com o dinheiro real, falta lançar algum valor antigo (ex.: saldo de abertura).</td></tr>`;
 
-  document.querySelectorAll('#resumoCaixa [data-filtrar-categoria]').forEach(linha => {
-    linha.addEventListener('click', () => {
+  document.querySelectorAll('#resumoCaixa [data-filtrar-categoria]').forEach(tr => {
+    tr.addEventListener('click', () => {
       const select = document.getElementById('filtroCategoriaCaixa');
-      select.value = linha.dataset.filtrarCategoria;
+      select.value = tr.dataset.filtrarCategoria;
       renderizarTabelaCaixa();
       select.scrollIntoView({ behavior: 'smooth', block: 'center' });
     });
@@ -285,8 +421,8 @@ function renderizarFluxoCaixa(lancamentos, saldoInicial, mesAno){
 }
 
 // --------------------------------------------------------
-// Filtro por categoria (só na tabela de lançamentos; os cartões do topo
-// e o resumo por grupo continuam mostrando o mês inteiro)
+// Filtro por categoria (só na tabela de lançamentos; o fluxo de caixa
+// continua mostrando o período inteiro)
 // --------------------------------------------------------
 const SEM_CATEGORIA_CAIXA = '__sem_categoria';
 const chaveCategoriaCaixa = l => (l.categorias_financeiras && l.categoria_id) ? String(l.categoria_id) : SEM_CATEGORIA_CAIXA;
@@ -307,12 +443,17 @@ function montarOpcoesFiltroCategoriaCaixa(lancamentos){
   select.value = itens.some(i => i.chave === anterior) ? anterior : '';
 }
 
+function lancamentosFiltradosCaixa(){
+  const todos = dadosCarregados.lancamentosCaixa || [];
+  const filtro = document.getElementById('filtroCategoriaCaixa').value;
+  return filtro ? todos.filter(l => chaveCategoriaCaixa(l) === filtro) : todos;
+}
+
 function renderizarTabelaCaixa(){
   const corpo = document.getElementById('corpoTabelaCaixa');
   const resumoFiltro = document.getElementById('resumoFiltroCaixa');
-  const todos = dadosCarregados.lancamentosCaixa || [];
   const filtro = document.getElementById('filtroCategoriaCaixa').value;
-  const data = filtro ? todos.filter(l => chaveCategoriaCaixa(l) === filtro) : todos;
+  const data = lancamentosFiltradosCaixa();
   const formatarMoeda = v => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
   if (filtro){
@@ -331,7 +472,7 @@ function renderizarTabelaCaixa(){
   corpo.innerHTML = data.map(l => {
     const dataFormatada = new Date(l.data + 'T00:00:00').toLocaleDateString('pt-BR');
     const ehEntrada = l.tipo === 'entrada';
-    const nomeCategoria = l.categorias_financeiras ? l.categorias_financeiras.nome : (l.categoria ? capitalizar(l.categoria) : 'Sem categoria');
+    const nomeCategoria = nomeCategoriaCaixa(l);
     const semCategoria = !l.categorias_financeiras;
     return `
       <tr>
@@ -351,6 +492,80 @@ function renderizarTabelaCaixa(){
 }
 
 // --------------------------------------------------------
+// CSV (abre direto no Excel em pt-BR: separador ; e vírgula decimal).
+// Saídas vão com sinal negativo, para somar direto na planilha.
+// --------------------------------------------------------
+function numeroCsvCaixa(v){
+  const n = Math.abs(v) < 0.005 ? 0 : v;
+  return n.toFixed(2).replace('.', ',');
+}
+
+// aspas dobradas e proteção contra fórmulas do Excel (=, +, -, @ no início)
+function textoCsvCaixa(t){
+  let s = String(t === null || t === undefined ? '' : t).replace(/\r?\n/g, ' ');
+  if (/^[=+\-@]/.test(s)) s = "'" + s;
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function baixarArquivoCsvCaixa(linhas, nome){
+  const blob = new Blob(['\uFEFF' + linhas.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = nome;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+
+// a demonstração, com as mesmas colunas da tela
+function linhasCsvFluxoCaixa(){
+  const f = CAIXA.fluxo;
+  const linha = (descricao, categoria, valores, sinal = 1) =>
+    [textoCsvCaixa(descricao), textoCsvCaixa(categoria), ...valores.map(v => numeroCsvCaixa(v * sinal))].join(';');
+
+  const linhas = [['Demonstração', 'Categoria', ...f.colunas.map(c => f.varios ? c.rotulo : 'Valor (R$)')].map(textoCsvCaixa).join(';')];
+  linhas.push(linha('Saldo inicial', '', f.iniciais));
+  [['Entradas', f.entradas, 1], ['Saídas', f.saidas, -1]].forEach(([titulo, s, sinal]) => {
+    s.grupos.forEach(g => {
+      g.categorias.forEach(c => linhas.push(linha(`${titulo} - ${g.rotulo}`, c.nome, c.valores, sinal)));
+    });
+    linhas.push(linha(`Total de ${titulo.toLowerCase()}`, '', s.total, sinal));
+  });
+  linhas.push(linha('Variação líquida do caixa', '', f.variacao));
+  linhas.push(linha('Saldo final', '', f.finais));
+  return linhas;
+}
+
+function baixarCsvFluxoCaixa(){
+  if (!CAIXA.fluxo){ mostrarToast('Carregue o fluxo de caixa primeiro.', 'erro'); return; }
+  baixarArquivoCsvCaixa(linhasCsvFluxoCaixa(), `fluxo_de_caixa_${CAIXA.de}_a_${CAIXA.ate}.csv`);
+}
+
+// um lançamento por linha, respeitando o filtro de categoria
+function linhasCsvLancamentosCaixa(lancamentos){
+  const linhas = [['Data', 'Tipo', 'Categoria', 'Grupo da DRE', 'Origem', 'Observação', 'Valor (R$)'].map(textoCsvCaixa).join(';')];
+  lancamentos.slice().sort((a, b) => String(a.data).localeCompare(String(b.data))).forEach(l => {
+    const grupo = grupoDoLancamento(l);
+    linhas.push([
+      textoCsvCaixa(new Date(l.data + 'T12:00:00').toLocaleDateString('pt-BR')),
+      textoCsvCaixa(l.tipo === 'entrada' ? 'Entrada' : 'Saída'),
+      textoCsvCaixa(nomeCategoriaCaixa(l)),
+      textoCsvCaixa(grupo ? rotuloGrupoDre(grupo) : 'Sem grupo'),
+      textoCsvCaixa(capitalizar(l.origem)),
+      textoCsvCaixa(l.observacao),
+      numeroCsvCaixa(l.tipo === 'entrada' ? Number(l.valor) : -Number(l.valor)),
+    ].join(';'));
+  });
+  return linhas;
+}
+
+function baixarCsvLancamentosCaixa(){
+  const lista = CAIXA.fluxo ? lancamentosFiltradosCaixa() : [];
+  if (!lista.length){ mostrarToast('Não há lançamentos para exportar neste período.', 'erro'); return; }
+  baixarArquivoCsvCaixa(linhasCsvLancamentosCaixa(lista), `lancamentos_${CAIXA.de}_a_${CAIXA.ate}.csv`);
+}
+
+// --------------------------------------------------------
 // Resumo por grupo — um card por grupo do DRE, com cada categoria
 // dentro dele ordenada da maior pra menor (curva ABC simples: dá
 // pra ver de cara o que mais pesa em cada grupo)
@@ -359,7 +574,7 @@ function resumoPorGrupo(lancamentos, grupo){
   const doGrupo = lancamentos.filter(l => grupoDoLancamento(l) === grupo);
   const porCategoria = {};
   doGrupo.forEach(l => {
-    const nome = l.categorias_financeiras ? l.categorias_financeiras.nome : (l.categoria ? capitalizar(l.categoria) : 'Sem categoria');
+    const nome = nomeCategoriaCaixa(l);
     porCategoria[nome] = (porCategoria[nome] || 0) + Number(l.valor);
   });
   return Object.entries(porCategoria).sort((a, b) => b[1] - a[1]);
@@ -385,10 +600,50 @@ function renderizarResumosPorGrupo(lancamentos){
   }).join('');
 }
 
-filtroPeriodoCaixa.value = mesAtualISO();
-filtroPeriodoCaixa.addEventListener('change', carregarCaixa);
-document.getElementById('filtroCategoriaCaixa').addEventListener('change', renderizarTabelaCaixa);
-document.getElementById('btnNovoLancamento').addEventListener('click', () => abrirModalNovoLancamento());
+// --------------------------------------------------------
+// Controles
+// --------------------------------------------------------
+function aplicarAtalhoCaixa(valor){
+  const hoje = mesAtualISO();
+  const ano = Number(hoje.slice(0, 4));
+  let de, ate = limitesDoMes(hoje).ultimoDia;
+  if (valor === '3m') de = `${somarMesesCaixa(hoje, -2)}-01`;
+  else if (valor === '6m') de = `${somarMesesCaixa(hoje, -5)}-01`;
+  else if (valor === 'ano'){ de = `${ano}-01-01`; ate = `${ano}-12-31`; }
+  else if (valor === 'ano_passado'){ de = `${ano - 1}-01-01`; ate = `${ano - 1}-12-31`; }
+  else return;
+  document.getElementById('caixaModo').value = 'periodo';
+  document.getElementById('caixaDe').value = de;
+  document.getElementById('caixaAte').value = ate;
+  atualizarControlesCaixa();
+  carregarCaixa();
+}
+
+(function iniciarCaixa(){
+  filtroPeriodoCaixa.value = mesAtualISO();
+  document.getElementById('caixaDe').value = `${mesAtualISO()}-01`;
+  document.getElementById('caixaAte').value = limitesDoMes(mesAtualISO()).ultimoDia;
+  atualizarControlesCaixa();
+
+  document.getElementById('caixaModo').addEventListener('change', () => { atualizarControlesCaixa(); carregarCaixa(); });
+  filtroPeriodoCaixa.addEventListener('change', carregarCaixa);
+  document.getElementById('caixaDe').addEventListener('change', carregarCaixa);
+  document.getElementById('caixaAte').addEventListener('change', carregarCaixa);
+  [['caixaMesAnterior', -1], ['caixaMesSeguinte', 1]].forEach(([id, passo]) => {
+    document.getElementById(id).addEventListener('click', () => {
+      filtroPeriodoCaixa.value = somarMesesCaixa(filtroPeriodoCaixa.value || mesAtualISO(), passo);
+      carregarCaixa();
+    });
+  });
+  document.getElementById('caixaAtalhos').addEventListener('change', evento => {
+    aplicarAtalhoCaixa(evento.target.value);
+    evento.target.value = '';
+  });
+  document.getElementById('caixaBaixarCsv').addEventListener('click', baixarCsvFluxoCaixa);
+  document.getElementById('caixaBaixarLancamentosCsv').addEventListener('click', baixarCsvLancamentosCaixa);
+  document.getElementById('filtroCategoriaCaixa').addEventListener('change', renderizarTabelaCaixa);
+  document.getElementById('btnNovoLancamento').addEventListener('click', () => abrirModalNovoLancamento());
+})();
 
 // --------------------------------------------------------
 // Lançamento manual (modal genérico, despachado pelo init.js) —
@@ -496,7 +751,7 @@ function custeioCurtoCategoria(c){
 function abrirModalAlterarCategoriaLancamento(id){
   const l = (dadosCarregados.lancamentosCaixa || []).find(x => String(x.id) === String(id));
   if (!l) return;
-  const atual = l.categorias_financeiras ? l.categorias_financeiras.nome : (l.categoria ? capitalizar(l.categoria) : 'Sem categoria');
+  const atual = nomeCategoriaCaixa(l);
   const automatico = ehLancamentoAutomatico(l);
   const opcoes = categoriasFinanceirasAtivas.filter(c => c.tipo === l.tipo);
 
